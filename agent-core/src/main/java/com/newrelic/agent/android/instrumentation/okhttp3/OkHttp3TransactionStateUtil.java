@@ -31,6 +31,7 @@ import okhttp3.Headers;
 import okhttp3.Request;
 import okhttp3.RequestBody;
 import okhttp3.Response;
+import okhttp3.ResponseBody;
 
 public class OkHttp3TransactionStateUtil extends TransactionStateUtil {
 
@@ -83,9 +84,22 @@ public class OkHttp3TransactionStateUtil extends TransactionStateUtil {
             }
         }
 
-        inspectAndInstrumentResponse(transactionState, appData, (int) contentLength, statusCode);
+        // Pass contentLength as long — no narrowing cast. Callers that previously
+        // cast to (int) would silently overflow for payloads > Integer.MAX_VALUE (~2 GB).
+        inspectAndInstrumentResponse(transactionState, appData, contentLength, statusCode);
 
-        return addTransactionAndErrorData(transactionState, response);
+        if (contentLength >= 0 || response == null || response.body() == null) {
+            // Content-Length is known (or there is nothing to stream): finalise immediately.
+            return addTransactionAndErrorData(transactionState, response);
+        }
+
+        // Content-Length is unknown — typical for chunked transfer-encoding or transparent
+        // gzip decompression. Wrap the body in a CountingResponseBody so that bytes are
+        // tallied as the caller reads the stream. The transaction is finalised inside
+        // CountingResponseBody.close() once the caller is done consuming the body.
+        // Memory overhead: O(1) — only ATTRIBUTE_VALUE_MAX_LENGTH bytes are buffered for
+        // error-body capture; the rest of the stream passes through with no extra allocation.
+        return wrapResponseWithCountingBody(transactionState, response, statusCode);
     }
 
     private static long exhaustiveContentLength(Response response) {
@@ -257,6 +271,75 @@ public class OkHttp3TransactionStateUtil extends TransactionStateUtil {
         }
 
         return response;
+    }
+
+    /**
+     * Wraps the response body in a {@link CountingResponseBody} and defers transaction
+     * finalisation until the caller closes the body.
+     *
+     * <p>This path is taken only when {@link #exhaustiveContentLength(Response)} returns
+     * {@code -1} (chunked transfer-encoding, transparent gzip decompression, or any other
+     * response where the wire size is not declared up-front).</p>
+     *
+     * <p>When the caller closes the response body the {@link CountingResponseBody.OnCloseCallback}
+     * fires and:
+     * <ol>
+     *   <li>Sets {@code bytesReceived} on the still-open {@link TransactionState} to the true
+     *       total — a {@code long}, so 10 GB payloads are reported without overflow.</li>
+     *   <li>For HTTP error responses the first {@link com.newrelic.agent.android.analytics.AnalyticsAttribute#ATTRIBUTE_VALUE_MAX_LENGTH}
+     *       bytes that were captured in-flight are turned into a synthetic {@link okhttp3.ResponseBody}
+     *       so that {@link #addTransactionAndErrorData} can still populate {@code nr.responseBody}
+     *       without calling {@code peekBody()} on the already-exhausted stream.</li>
+     *   <li>Calls {@link #addTransactionAndErrorData} to freeze the transaction and enqueue
+     *       the {@link com.newrelic.agent.android.measurement.HttpTransactionMeasurement}.</li>
+     * </ol>
+     * </p>
+     */
+    private static Response wrapResponseWithCountingBody(
+            final TransactionState transactionState,
+            final Response response,
+            final int statusCode) {
+
+        final ResponseBody originalBody = response.body();
+        if (originalBody == null) {
+            return addTransactionAndErrorData(transactionState, response);
+        }
+
+        // Capture the first ATTRIBUTE_VALUE_MAX_LENGTH bytes only for error responses —
+        // success responses never need nr.responseBody so there is no reason to buffer anything.
+        final boolean isError = TransactionState.isRequestError(statusCode)
+                || transactionState.isErrorOrFailure();
+        final long captureLimit = isError ? ATTRIBUTE_VALUE_MAX_LENGTH : 0L;
+
+        // Capture the MediaType now; originalBody may be closed by the time the callback fires.
+        final okhttp3.MediaType contentType = originalBody.contentType();
+
+        final CountingResponseBody countingBody = new CountingResponseBody(
+                originalBody,
+                captureLimit,
+                new CountingResponseBody.OnCloseCallback() {
+                    @Override
+                    public void onClose(final long bytesRead, final String capturedChunk) {
+                        // bytesRead is the true decompressed application-layer payload size.
+                        // It is a long — no overflow possible even for 10 GB responses.
+                        transactionState.setBytesReceived(bytesRead);
+
+                        Response responseForFinalization = response;
+                        if (isError && capturedChunk != null && !capturedChunk.isEmpty()) {
+                            // Reconstruct a minimal ResponseBody from the in-flight captured
+                            // bytes so addTransactionAndErrorData can set nr.responseBody via
+                            // its normal peekBody() path, without touching the closed stream.
+                            okhttp3.ResponseBody capturedBody =
+                                    okhttp3.ResponseBody.create(contentType, capturedChunk);
+                            responseForFinalization =
+                                    response.newBuilder().body(capturedBody).build();
+                        }
+
+                        addTransactionAndErrorData(transactionState, responseForFinalization);
+                    }
+                });
+
+        return response.newBuilder().body(countingBody).build();
     }
 
     /**
