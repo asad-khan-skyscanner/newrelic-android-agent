@@ -28,9 +28,16 @@ import java.util.Set;
 import java.util.TreeMap;
 
 import okhttp3.Headers;
+import okhttp3.MediaType;
 import okhttp3.Request;
 import okhttp3.RequestBody;
 import okhttp3.Response;
+import okhttp3.ResponseBody;
+
+import okio.Buffer;
+import okio.BufferedSource;
+import okio.ForwardingSource;
+import okio.Okio;
 
 public class OkHttp3TransactionStateUtil extends TransactionStateUtil {
 
@@ -83,9 +90,16 @@ public class OkHttp3TransactionStateUtil extends TransactionStateUtil {
             }
         }
 
-        inspectAndInstrumentResponse(transactionState, appData, (int) contentLength, statusCode);
+        inspectAndInstrumentResponse(transactionState, appData, contentLength, statusCode);
 
-        return addTransactionAndErrorData(transactionState, response);
+        if (contentLength >= 0 || response == null || response.body() == null) {
+            return addTransactionAndErrorData(transactionState, response);
+        }
+
+        // Content-Length unknown (chunked / gzip): defer finalisation until the caller closes
+        // the body, at which point the true byte count is known. All counting happens inside
+        // the ForwardingSource — O(1) memory, one long increment per okio segment read.
+        return wrapResponseWithCountingBody(transactionState, response, statusCode);
     }
 
     private static long exhaustiveContentLength(Response response) {
@@ -205,6 +219,64 @@ public class OkHttp3TransactionStateUtil extends TransactionStateUtil {
         }
 
         return response;
+    }
+
+    private static Response wrapResponseWithCountingBody(
+            final TransactionState transactionState,
+            final Response response,
+            final int statusCode) {
+
+        final ResponseBody original = response.body();
+        if (original == null) {
+            return addTransactionAndErrorData(transactionState, response);
+        }
+
+        final long[] bytesRead = {0L};
+        final boolean isError = TransactionState.isRequestError(statusCode)
+                || transactionState.isErrorOrFailure();
+        final Buffer captureBuffer = isError ? new Buffer() : null;
+        final MediaType contentType = original.contentType();
+
+        // ForwardingSource counts every byte as it passes through — O(1) overhead,
+        // no payload is held in memory beyond the optional captureBuffer.
+        final BufferedSource countingSource = Okio.buffer(new ForwardingSource(original.source()) {
+            @Override
+            public long read(final Buffer sink, final long byteCount) throws IOException {
+                final long n = super.read(sink, byteCount);
+                if (n > 0) {
+                    bytesRead[0] += n;
+                    if (captureBuffer != null && captureBuffer.size() < ATTRIBUTE_VALUE_MAX_LENGTH) {
+                        sink.copyTo(captureBuffer, sink.size() - n,
+                                Math.min(n, ATTRIBUTE_VALUE_MAX_LENGTH - captureBuffer.size()));
+                    }
+                }
+                return n;
+            }
+        });
+
+        final ResponseBody countingBody = new ResponseBody() {
+            @Override public MediaType contentType()    { return contentType; }
+            @Override public long contentLength()       { return -1; }
+            @Override public BufferedSource source()    { return countingSource; }
+
+            @Override
+            public void close() {
+                try {
+                    original.close();
+                } finally {
+                    transactionState.setBytesReceived(bytesRead[0]);
+                    Response fin = response;
+                    if (captureBuffer != null && captureBuffer.size() > 0) {
+                        fin = response.newBuilder()
+                                .body(ResponseBody.create(contentType, captureBuffer.readUtf8()))
+                                .build();
+                    }
+                    addTransactionAndErrorData(transactionState, fin);
+                }
+            }
+        };
+
+        return response.newBuilder().body(countingBody).build();
     }
 
     public static Request setDistributedTraceHeaders(TransactionState transactionState, Request request) {
