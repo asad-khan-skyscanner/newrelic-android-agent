@@ -42,19 +42,9 @@ public class PrebufferedResponseBody extends ResponseBody {
 
     @Override
     public long contentLength() {
-        long contentLength = impl.contentLength();
-        switch ((int) contentLength) {
-            case -1:
-                // contentLength == -1 means the source hasn't been read yet
-                // so return that to caller
-                break;
-            case 0:
-                // if the impl buffer is empty (has been exhausted),
-                // return length of current source buffer (could also be 0)
-                contentLength = source.buffer().size();
-                break;
-        }
-
+        // this.contentLength is computed in the constructor as either the impl's declared
+        // length (when >= 0) or source.buffer().size() after fully buffering the body.
+        // Return it directly so callers always receive the accurate byte count instead of -1.
         return contentLength;
     }
     @Override
