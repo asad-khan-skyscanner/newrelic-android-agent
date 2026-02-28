@@ -38,6 +38,7 @@ import okhttp3.ResponseBody;
 
 import static com.newrelic.agent.android.harvest.type.HarvestErrorCodes.NSURLErrorDNSLookupFailed;
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
@@ -697,13 +698,14 @@ public class OkHttp3TransactionStateUtilTest {
     }
 
     /**
-     * Test that peekBody() is used as LAST RESORT when body().contentLength() returns -1
-     * and no Content-Length header is present
+     * Unknown-length responses (no header, body returns -1) must yield -1 from
+     * exhaustiveContentLength(). The peekBody() fallback was removed to prevent ~100 s
+     * blocking on streaming responses; unknown-length bytes are now counted on-the-fly
+     * by the inline ForwardingSource in wrapResponseWithCountingBody.
      */
     @Test
-    public void testContentLengthFromPeekBodyWhenBodyReturnsMinusOne() throws Exception {
-        String content = "Chunked response without Content-Length header";
-        ResponseBody body = createResponseBodyWithoutContentLength(content);
+    public void testUnknownLengthYieldsMinusOneFromExhaustiveContentLength() throws Exception {
+        ResponseBody body = createResponseBodyWithoutContentLength(generateString(5000));
 
         Response response = new Response.Builder()
                 .request(provideRequest())
@@ -711,26 +713,19 @@ public class OkHttp3TransactionStateUtilTest {
                 .code(HttpStatus.SC_OK)
                 .body(body)
                 .message("200 OK")
-                .header("Transfer-Encoding", "chunked")
-                // No Content-Length header, so will fall back to peekBody
                 .build();
 
-        long contentLength = invokeExhaustiveContentLength(response);
-
-        // Should get content length from peekBody() as last resort - limited to 4097 bytes
-        assertTrue("Content length should be > 0", contentLength > 0);
-        assertTrue("Content length should be <= 4097 (peek limit)", contentLength <= 4097);
+        assertEquals("Unknown-length response must yield -1 — counting body handles measurement",
+                -1L, invokeExhaustiveContentLength(response));
     }
 
     /**
-     * Test that peekBody is limited to 4097 bytes to prevent memory issues
-     * (only used as last resort when all other methods fail)
+     * When body().contentLength() returns -1 but a valid Content-Length header is present,
+     * exhaustiveContentLength() must parse and return the header value.
      */
     @Test
-    public void testPeekBodyLimitedTo4097Bytes() throws Exception {
-        // Create a very large response (100KB) with no Content-Length header
-        String largeContent = generateString(100 * 1024);
-        ResponseBody body = createResponseBodyWithoutContentLength(largeContent);
+    public void testExhaustiveContentLengthFallsBackToHeader() throws Exception {
+        ResponseBody body = createResponseBodyWithoutContentLength("some content");
 
         Response response = new Response.Builder()
                 .request(provideRequest())
@@ -738,37 +733,23 @@ public class OkHttp3TransactionStateUtilTest {
                 .code(HttpStatus.SC_OK)
                 .body(body)
                 .message("200 OK")
-                .header("Transfer-Encoding", "chunked")
-                // No Content-Length header, so will fall back to peekBody as last resort
+                .header(Constants.Network.CONTENT_LENGTH_HEADER, "99")
                 .build();
 
-        long contentLength = invokeExhaustiveContentLength(response);
-
-        // Should return at most 4097 (ATTRIBUTE_VALUE_MAX_LENGTH + 1)
-        assertTrue("Content length should be > 0", contentLength > 0);
-        assertTrue("Content length should be limited to 4097 bytes, got: " + contentLength,
-                  contentLength <= 4097);
+        assertEquals("Content-Length header must be used when body.contentLength() returns -1",
+                99L, invokeExhaustiveContentLength(response));
     }
 
     /**
-     * Test that malformed Content-Length header falls back to peekBody
+     * Malformed Content-Length header with no network response: exhaustiveContentLength()
+     * must return -1 (not a peekBody-derived value — that fallback no longer exists).
      */
     @Test
-    public void testMalformedContentLengthHeader() throws Exception {
+    public void testMalformedContentLengthHeaderReturnsMinusOne() throws Exception {
         ResponseBody body = new ResponseBody() {
-            @Override
-            public MediaType contentType() {
-                return MediaType.parse("text/plain");
-            }
-
-            @Override
-            public long contentLength() {
-                return -1;
-            }
-
-            @Override
-            public okio.BufferedSource source() {
-                // Empty source, so peekBody will return 0
+            @Override public MediaType contentType() { return MediaType.parse("text/plain"); }
+            @Override public long contentLength()    { return -1; }
+            @Override public okio.BufferedSource source() {
                 return okio.Okio.buffer(okio.Okio.source(new java.io.ByteArrayInputStream(new byte[0])));
             }
         };
@@ -782,98 +763,179 @@ public class OkHttp3TransactionStateUtilTest {
                 .header(Constants.Network.CONTENT_LENGTH_HEADER, "not-a-number")
                 .build();
 
-        long contentLength = invokeExhaustiveContentLength(response);
-
-        // Malformed header is skipped, peekBody returns 0 for empty source
-        assertEquals("Content length should be 0 from peekBody (empty source)", 0L, contentLength);
+        assertEquals("Malformed Content-Length with no network response must yield -1",
+                -1L, invokeExhaustiveContentLength(response));
     }
 
-    /**
-     * Test that empty response body returns 0
-     */
+    /** Empty body (Content-Length: 0) must continue to return 0. */
     @Test
     public void testEmptyResponseBody() throws Exception {
-        ResponseBody body = createResponseBodyWithContent("");
-
         Response response = new Response.Builder()
                 .request(provideRequest())
                 .protocol(Protocol.HTTP_1_1)
                 .code(HttpStatus.SC_NO_CONTENT)
-                .body(body)
+                .body(createResponseBodyWithContent(""))
                 .message("204 No Content")
                 .header(Constants.Network.CONTENT_LENGTH_HEADER, "0")
                 .build();
 
-        long contentLength = invokeExhaustiveContentLength(response);
-
-        assertEquals("Content length should be 0 for empty body", 0L, contentLength);
+        assertEquals("Empty body must yield 0", 0L, invokeExhaustiveContentLength(response));
     }
 
+    // ========================================
+    // Inline counting-body deferred-finalization path
+    // ========================================
+
     /**
-     * Test boundary: exactly 4096 bytes (via peekBody as last resort)
+     * For an unknown-length response the returned body must NOT be the original body —
+     * it is wrapped in an anonymous counting ResponseBody whose close() triggers finalisation.
      */
     @Test
-    public void testExactly4096BytesViaPeekBody() throws Exception {
-        String content = generateString(4096);
-        ResponseBody body = createResponseBodyWithoutContentLength(content);
+    public void testUnknownLengthResponseBodyIsWrapped() {
+        ResponseBody original = createResponseBodyWithoutContentLength("chunked content");
 
         Response response = new Response.Builder()
                 .request(provideRequest())
                 .protocol(Protocol.HTTP_1_1)
                 .code(HttpStatus.SC_OK)
-                .body(body)
+                .body(original)
                 .message("200 OK")
-                // No Content-Length header, so will use peekBody as last resort
                 .build();
 
-        long contentLength = invokeExhaustiveContentLength(response);
+        Response result = OkHttp3TransactionStateUtil.inspectAndInstrumentResponse(transactionState, response);
 
-        assertEquals("Content length should be 4096 from peekBody", 4096L, contentLength);
+        assertNotNull("Response must not be null", result);
+        assertNotNull("Response body must not be null", result.body());
+        assertFalse("Returned body must be a new wrapper, not the original instance",
+                result.body() == original);
     }
 
     /**
-     * Test boundary: 4097 bytes (at peek limit, via peekBody as last resort)
+     * bytesReceived must equal the actual payload size after the counting body is closed.
      */
     @Test
-    public void testExactly4097BytesViaPeekBody() throws Exception {
-        String content = generateString(4097);
-        ResponseBody body = createResponseBodyWithoutContentLength(content);
+    public void testUnknownLengthResponseBytesReceivedCorrectAfterBodyClose() throws Exception {
+        String content = "exactly known content for counting test";
+        byte[] contentBytes = content.getBytes("UTF-8");
 
         Response response = new Response.Builder()
                 .request(provideRequest())
                 .protocol(Protocol.HTTP_1_1)
                 .code(HttpStatus.SC_OK)
-                .body(body)
+                .body(createResponseBodyWithoutContentLength(content))
                 .message("200 OK")
-                // No Content-Length header, so will use peekBody as last resort
                 .build();
 
-        long contentLength = invokeExhaustiveContentLength(response);
+        Response result = OkHttp3TransactionStateUtil.inspectAndInstrumentResponse(transactionState, response);
 
-        assertEquals("Content length should be 4097 from peekBody (at peek limit)", 4097L, contentLength);
+        assertEquals("bytesReceived must be 0 before body is consumed", 0L,
+                transactionState.getBytesReceived());
+
+        result.body().source().readByteArray();
+        result.body().close();
+
+        assertEquals("bytesReceived must equal actual payload byte count after close",
+                contentBytes.length, transactionState.getBytesReceived());
     }
 
     /**
-     * Test boundary: 5000 bytes exceeds peek limit (via peekBody as last resort)
+     * Transaction must be queued only after the counting body is closed.
      */
     @Test
-    public void testExceeds4097BytesViaPeekBody() throws Exception {
-        String content = generateString(5000);
-        ResponseBody body = createResponseBodyWithoutContentLength(content);
+    public void testUnknownLengthResponseTransactionQueuedAfterBodyClose() throws Exception {
+        TestHarvest testHarvest = new TestHarvest();
 
         Response response = new Response.Builder()
                 .request(provideRequest())
                 .protocol(Protocol.HTTP_1_1)
                 .code(HttpStatus.SC_OK)
-                .body(body)
+                .body(createResponseBodyWithoutContentLength("deferred finalization payload"))
                 .message("200 OK")
-                // No Content-Length header, so will use peekBody as last resort
                 .build();
 
-        long contentLength = invokeExhaustiveContentLength(response);
+        Response result = OkHttp3TransactionStateUtil.inspectAndInstrumentResponse(transactionState, response);
 
-        // peekBody limited to 4097, so should return 4097 not 5000
-        assertEquals("Content length should be limited to 4097 from peekBody", 4097L, contentLength);
+        result.body().source().readByteArray();
+        result.body().close();
+
+        testHarvest.verifyQueuedTransactions(1);
+    }
+
+    /**
+     * Known-length response (body().contentLength() >= 0) must be finalised immediately
+     * and the returned body must be the original unmodified body.
+     */
+    @Test
+    public void testKnownLengthResponseFinalizedImmediately() throws Exception {
+        TestHarvest testHarvest = new TestHarvest();
+        ResponseBody original = createResponseBodyWithContent("known length content");
+
+        Response response = new Response.Builder()
+                .request(provideRequest())
+                .protocol(Protocol.HTTP_1_1)
+                .code(HttpStatus.SC_OK)
+                .body(original)
+                .message("200 OK")
+                .build();
+
+        Response result = OkHttp3TransactionStateUtil.inspectAndInstrumentResponse(transactionState, response);
+
+        assertTrue("Known-length body must be the original unmodified instance",
+                result.body() == original);
+        testHarvest.verifyQueuedTransactions(1);
+    }
+
+    /**
+     * A large unknown-length payload (50 KB) must report the exact byte count —
+     * not a capped value like 4096/4097 from the old peekBody approach.
+     */
+    @Test
+    public void testLargeUnknownLengthBodyReportsExactByteCount() throws Exception {
+        int size = 50 * 1024;
+        byte[] contentBytes = generateString(size).getBytes("UTF-8");
+
+        Response response = new Response.Builder()
+                .request(provideRequest())
+                .protocol(Protocol.HTTP_1_1)
+                .code(HttpStatus.SC_OK)
+                .body(createResponseBodyWithoutContentLength(new String(contentBytes, "UTF-8")))
+                .message("200 OK")
+                .build();
+
+        Response result = OkHttp3TransactionStateUtil.inspectAndInstrumentResponse(transactionState, response);
+        result.body().source().readByteArray();
+        result.body().close();
+
+        assertEquals("bytesReceived must equal the full 50 KB payload",
+                contentBytes.length, transactionState.getBytesReceived());
+        assertTrue("bytesReceived must far exceed the old 4097-byte cap",
+                transactionState.getBytesReceived() > 4097);
+    }
+
+    /**
+     * Error response (4xx) with unknown length must set bytesReceived and queue the transaction.
+     */
+    @Test
+    public void testErrorUnknownLengthResponseBytesReceivedAndTransactionQueued() throws Exception {
+        TestHarvest testHarvest = new TestHarvest();
+        String errorBody = "{\"error\":\"Not Found\"}";
+        byte[] errorBytes = errorBody.getBytes("UTF-8");
+
+        Response response = new Response.Builder()
+                .request(provideRequest())
+                .protocol(Protocol.HTTP_1_1)
+                .code(HttpStatus.SC_NOT_FOUND)
+                .body(createResponseBodyWithoutContentLength(errorBody))
+                .message("404 Not Found")
+                .build();
+
+        Response result = OkHttp3TransactionStateUtil.inspectAndInstrumentResponse(transactionState, response);
+        result.body().source().readByteArray();
+        result.body().close();
+
+        assertEquals("bytesReceived must equal error payload byte count",
+                errorBytes.length, transactionState.getBytesReceived());
+        testHarvest.verifyQueuedTransactions(1);
     }
 
 }

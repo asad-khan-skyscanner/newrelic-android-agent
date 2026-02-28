@@ -38,7 +38,7 @@ public class TransactionStateUtil {
         inspectAndInstrument(transactionState, conn.getURL().toString(), conn.getRequestMethod());
     }
 
-    public static void inspectAndInstrumentResponse(final TransactionState transactionState, final String appData, final int contentLength, final int statusCode) {
+    public static void inspectAndInstrumentResponse(final TransactionState transactionState, final String appData, final long contentLength, final int statusCode) {
         if (appData != null && !appData.equals("")) {
             transactionState.setAppData(appData);
         }
